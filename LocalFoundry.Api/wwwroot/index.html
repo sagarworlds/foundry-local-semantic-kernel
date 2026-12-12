@@ -198,15 +198,18 @@
   const $ = (id) => document.getElementById(id);
 
   async function readProblemDetail(res) {
+    // Read the body once as text: a failed res.json() would already have consumed it, so a
+    // non-JSON error (a proxy's HTML page, a bare plain-text 500) could not be read afterwards.
+    const text = await res.text().catch(() => '');
     try {
-      const body = await res.json();
+      const body = JSON.parse(text);
       // ValidationProblem (400) responses carry per-field messages in `errors` rather than `detail`.
       if (body.errors) {
         return Object.values(body.errors).flat().join(' ');
       }
       return body.detail || body.title || JSON.stringify(body);
     } catch {
-      return await res.text().catch(() => res.statusText);
+      return text || res.statusText;
     }
   }
 

@@ -75,6 +75,8 @@ HTTP request → Minimal API endpoint → IChatClient (Microsoft.Extensions.AI)
 
 The settings are validated at startup: the app refuses to start, naming the bad setting, if `Endpoint` isn't an http(s) URL, `ModelId`/`ApiKey`/`SystemPrompt` is empty or the timeout isn't positive.
 
+`AllowedHosts` (also in `appsettings.json`) defaults to `localhost;127.0.0.1;[::1]`, so the API only answers requests addressed to a loopback name and returns `400` for any other `Host` header. The API has no authentication, and binding to `127.0.0.1` alone doesn't stop a web page from reaching it through [DNS rebinding](https://en.wikipedia.org/wiki/DNS_rebinding); checking the `Host` header does. Ports are ignored, so `localhost:5189` and the Docker examples work as is. If you deliberately serve it under another name (behind a reverse proxy, say), add that name, e.g. `AllowedHosts=localhost;api.internal.example` (as an environment variable in Docker: `-e AllowedHosts=...`).
+
 ## Running
 
 ```powershell

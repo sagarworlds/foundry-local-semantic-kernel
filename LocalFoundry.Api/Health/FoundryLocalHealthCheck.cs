@@ -10,7 +10,9 @@ namespace LocalFoundry.Api.Health;
 /// <summary>
 /// Reports whether Foundry Local's OpenAI-compatible endpoint is reachable and whether the
 /// configured model is loaded, by listing its models (<c>GET {Endpoint}/models</c>), which is
-/// cheap and doesn't run inference.
+/// cheap and doesn't run inference. The configured alias is resolved to its catalog variant id(s)
+/// via <see cref="ConfiguredModelResolver"/> and matched exactly; the old alias-prefix heuristic
+/// is only a fallback for when the catalog cannot answer.
 /// </summary>
 public sealed class FoundryLocalHealthCheck : IHealthCheck
 {
@@ -22,15 +24,21 @@ public sealed class FoundryLocalHealthCheck : IHealthCheck
     private static readonly TimeSpan ProbeTimeout = TimeSpan.FromSeconds(3);
 
     private readonly IHttpClientFactory _httpClientFactory;
+    private readonly ConfiguredModelResolver _modelResolver;
     private readonly Uri _modelsUri;
     private readonly string _modelId;
 
     /// <summary>Creates the check.</summary>
     /// <param name="httpClientFactory">Supplies the pooled client used for Foundry Local calls.</param>
     /// <param name="options">Supplies the Foundry Local endpoint.</param>
-    public FoundryLocalHealthCheck(IHttpClientFactory httpClientFactory, IOptions<FoundryLocalOptions> options)
+    /// <param name="modelResolver">Resolves the configured alias to its catalog variant id(s), cached and latency-bounded.</param>
+    public FoundryLocalHealthCheck(
+        IHttpClientFactory httpClientFactory,
+        IOptions<FoundryLocalOptions> options,
+        ConfiguredModelResolver modelResolver)
     {
         _httpClientFactory = httpClientFactory;
+        _modelResolver = modelResolver;
         _modelsUri = new Uri(options.Value.Endpoint.TrimEnd('/') + "/models");
         _modelId = options.Value.ModelId;
     }
@@ -42,12 +50,13 @@ public sealed class FoundryLocalHealthCheck : IHealthCheck
     }
 
     // A missing model is Degraded rather than Unhealthy: the runtime itself is up, requests that
-    // name another loaded model still work, and the match below is a heuristic.
-    private HealthCheckResult DescribeModelState(IReadOnlyList<string> loadedModels)
+    // name another loaded model still work, and when the catalog cannot answer the match below
+    // falls back to a heuristic.
+    private HealthCheckResult DescribeModelState(IReadOnlyList<string> loadedModels, IReadOnlyList<string>? expectedModelIds)
     {
         var authority = _modelsUri.GetLeftPart(UriPartial.Authority);
 
-        if (loadedModels.Any(IsConfiguredModel))
+        if (loadedModels.Any(loadedModelId => IsConfiguredModel(loadedModelId, expectedModelIds)))
         {
             return HealthCheckResult.Healthy($"Foundry Local is reachable at {authority} and model '{_modelId}' is loaded.");
         }
@@ -58,10 +67,38 @@ public sealed class FoundryLocalHealthCheck : IHealthCheck
             $"(loaded: {loaded}). Run 'foundry model load {_modelId}' or change FoundryLocal:ModelId.");
     }
 
-    // Configuration holds an alias ("qwen2.5-0.5b") while Foundry Local lists full variant ids
-    // ("qwen2.5-0.5b-instruct-generic-cpu:4"), so a variant counts as the alias when it starts with it.
-    private bool IsConfiguredModel(string loadedModelId) =>
-        loadedModelId.StartsWith(_modelId, StringComparison.OrdinalIgnoreCase);
+    // When the catalog resolved the alias, only its exact variant id(s) count: a prefix match
+    // would call "phi-4" loaded when only "phi-4-mini" is, and miss aliases such as
+    // "deepseek-r1-7b" whose variant id does not start with the alias. When the catalog cannot
+    // answer, keep the previous heuristic: configuration holds an alias ("qwen2.5-0.5b") while
+    // Foundry Local lists full variant ids ("qwen2.5-0.5b-instruct-generic-cpu:4"), so a variant
+    // counted as the alias when it started with it (an exact id always counts).
+    private bool IsConfiguredModel(string loadedModelId, IReadOnlyList<string>? expectedModelIds)
+    {
+        if (expectedModelIds is not null)
+        {
+            return expectedModelIds.Any(expected => ModelIdsEqual(loadedModelId, expected));
+        }
+
+        return string.Equals(loadedModelId, _modelId, StringComparison.OrdinalIgnoreCase)
+            || loadedModelId.StartsWith(_modelId, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool ModelIdsEqual(string loadedModelId, string expectedModelId) =>
+        string.Equals(NormalizeModelId(loadedModelId), NormalizeModelId(expectedModelId), StringComparison.OrdinalIgnoreCase);
+
+    // The trailing ":<version>" of a variant id ("...-generic-cpu:4") is a revision of the same
+    // catalog entry, not a different model, so it is ignored when comparing against the catalog.
+    private static string NormalizeModelId(string modelId)
+    {
+        var trimmed = modelId.Trim();
+        var separator = trimmed.LastIndexOf(':');
+        return separator > 0
+            && separator < trimmed.Length - 1
+            && trimmed[(separator + 1)..].All(char.IsDigit)
+            ? trimmed[..separator]
+            : trimmed;
+    }
 
     /// <inheritdoc />
     public async Task<HealthCheckResult> CheckHealthAsync(HealthCheckContext context, CancellationToken cancellationToken = default)
@@ -80,7 +117,13 @@ public sealed class FoundryLocalHealthCheck : IHealthCheck
             }
 
             var loadedModels = await ReadModelIdsAsync(response, timeout.Token);
-            return DescribeModelState(loadedModels);
+
+            // Resolved through the catalog cache (latency-bounded); null means the catalog could
+            // not answer yet, so DescribeModelState falls back to the prefix heuristic. The
+            // caller's token is used rather than the probe timeout so a slow catalog can never
+            // turn a reachable runtime into an "Unhealthy" timeout.
+            var expectedModelIds = await _modelResolver.GetExpectedModelIdsAsync(_modelId, cancellationToken);
+            return DescribeModelState(loadedModels, expectedModelIds);
         }
         // Reachable but not speaking the expected protocol: most likely the port belongs to something else.
         catch (JsonException ex)

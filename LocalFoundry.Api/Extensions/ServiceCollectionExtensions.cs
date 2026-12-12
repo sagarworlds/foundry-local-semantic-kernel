@@ -63,6 +63,13 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<IAgentService, SemanticKernelAgentService>();
         services.AddSingleton<IModelCatalogService, FoundryLocalCatalogService>();
 
+        // Singleton so its catalog cache survives between probes: health checks themselves are
+        // transient, so a cache held by FoundryLocalHealthCheck would be rebuilt on every probe.
+        services.AddSingleton(sp => new ConfiguredModelResolver(
+            sp.GetRequiredService<IModelCatalogService>(),
+            sp.GetRequiredService<TimeProvider>(),
+            sp.GetRequiredService<ILogger<ConfiguredModelResolver>>()));
+
         return services;
     }
 

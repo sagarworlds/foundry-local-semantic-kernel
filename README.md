@@ -274,7 +274,7 @@ What they check:
 - A server-side conversation records each exchange.
 - With the behaviour switch: a follow-up question recalls an earlier turn, and the agent uses the calculator tool.
 
-If you opt in but Foundry Local isn't answering, the tests **fail** with the commands to start it, rather than skip. The first run can be slow while the model loads. A `Degraded` health result means no loaded model matched the alias; the failure message lists the model ids Foundry Local reported, which shows whether the model isn't loaded or the matching rule needs adjusting.
+If you opt in but Foundry Local isn't answering, the tests **fail** with the commands to start it, rather than skip. The first run can be slow while the model loads. A `Degraded` health result means no loaded model matched the alias; the failure message lists the model ids Foundry Local reported, which shows whether the model isn't loaded. The health check resolves the configured alias to its exact catalog variant id(s) through `IModelCatalogService` (cached, with the catalog lookup bounded so `/health` stays fast) and only falls back to matching the alias as a prefix of the loaded id when the catalog cannot answer, such as when the native SDK is unavailable.
 
 ## Continuous integration
 
@@ -290,6 +290,7 @@ LocalFoundry.Api/
   Extensions/ServiceCollectionExtensions.cs  AddLocalFoundryAi(): Semantic Kernel, IChatClient and service registration
   Endpoints/                                 One class per endpoint group (info, health, chat, agent, models)
   Health/FoundryLocalHealthCheck.cs          Probes Foundry Local's /models endpoint for GET /health
+  Health/ConfiguredModelResolver.cs          Cached, latency-bounded alias -> variant id resolution via the catalog (prefix fallback when unavailable)
   Timeouts/ModelRequestTimeout.cs            504 timeout policy for endpoints that call the model
   Conversations/                             Server-side transcripts: IConversationStore (+ in-memory store) and ConversationSession
   ErrorHandling/                             Maps Foundry Local failures to 502/503 ProblemDetails

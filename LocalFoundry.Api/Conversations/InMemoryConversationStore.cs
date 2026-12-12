@@ -14,6 +14,7 @@ namespace LocalFoundry.Api.Conversations;
 public sealed class InMemoryConversationStore : IConversationStore
 {
     private readonly ConcurrentDictionary<string, Conversation> _conversations = new();
+    private readonly object _createGate = new();
     private readonly TimeProvider _timeProvider;
     private readonly int _maxConversations;
     private readonly TimeSpan _idleTimeout;
@@ -31,12 +32,18 @@ public sealed class InMemoryConversationStore : IConversationStore
     /// <inheritdoc />
     public string Create()
     {
-        MakeRoomForOneMore();
+        // Making room and inserting must happen as one step. Otherwise every concurrent caller
+        // can see room for one more before any of them inserts, and the limit is overshot.
+        // Only Create takes this lock; lookups, appends and deletes stay lock-free here.
+        lock (_createGate)
+        {
+            MakeRoomForOneMore();
 
-        // "N" format: 32 hex characters, safe in URLs and impractical to guess.
-        var id = Guid.NewGuid().ToString("N");
-        _conversations[id] = new Conversation(_timeProvider.GetUtcNow());
-        return id;
+            // "N" format: 32 hex characters, safe in URLs and impractical to guess.
+            var id = Guid.NewGuid().ToString("N");
+            _conversations[id] = new Conversation(_timeProvider.GetUtcNow());
+            return id;
+        }
     }
 
     /// <inheritdoc />
@@ -91,7 +98,15 @@ public sealed class InMemoryConversationStore : IConversationStore
 
         while (_conversations.Count >= _maxConversations)
         {
-            var leastRecentlyUsed = _conversations.MinBy(entry => entry.Value.LastUsed).Key;
+            // Work from a snapshot: a concurrent delete or expiry can empty the dictionary between
+            // the Count check above and picking a victim, and MinBy throws on an empty sequence.
+            var entries = _conversations.ToArray();
+            if (entries.Length == 0)
+            {
+                return;
+            }
+
+            var leastRecentlyUsed = entries.MinBy(entry => entry.Value.LastUsed).Key;
             _conversations.TryRemove(leastRecentlyUsed, out _);
         }
     }

@@ -30,6 +30,29 @@ public class InMemoryConversationStoreTests
     }
 
     [Fact]
+    public async Task Create_CalledConcurrently_NeverLeavesMoreThanMaxConversations()
+    {
+        const int max = 3;
+        const int threads = 16;
+
+        // Without serialising Create, every thread can see room for one more before any inserts.
+        for (var round = 0; round < 50; round++)
+        {
+            var store = CreateStore(maxConversations: max);
+            using var barrier = new Barrier(threads);
+
+            var ids = await Task.WhenAll(Enumerable.Range(0, threads).Select(_ => Task.Run(() =>
+            {
+                barrier.SignalAndWait();
+                return store.Create();
+            })));
+
+            var surviving = ids.Count(id => store.Get(id) is not null);
+            Assert.True(surviving <= max, $"Round {round}: {surviving} conversations survived, but MaxConversations is {max}.");
+        }
+    }
+
+    [Fact]
     public void Append_RecordsExchangesInOrder()
     {
         var store = CreateStore();

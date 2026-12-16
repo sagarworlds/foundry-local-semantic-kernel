@@ -117,6 +117,17 @@ public sealed class ApiEndpointTests : IDisposable
     }
 
     [Fact]
+    public async Task Health_RepeatedProbes_ResolveTheConfiguredModelFromTheCatalogOnlyOnce()
+    {
+        // The alias -> variant id resolution is cached (the health check itself is transient),
+        // so repeated probes do not re-ask the catalog service.
+        Assert.Equal(HttpStatusCode.OK, (await _client.GetAsync("/health")).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await _client.GetAsync("/health")).StatusCode);
+
+        Assert.Equal(1, _factory.Catalog.CallCount);
+    }
+
+    [Fact]
     public async Task Health_EndpointIsNotAnOpenAiApi_Returns503()
     {
         _factory.FoundryLocalHttp.Body = "<html>some other server</html>";

@@ -23,9 +23,9 @@ public sealed class FoundryLocalIntegrationTests(FoundryLocalFixture foundry) : 
         var response = await Client.GetAsync("/health");
         var body = await response.Content.ReadAsStringAsync();
 
-        // "Degraded" means Foundry Local answered but no loaded model id matched the alias:
-        // either the model isn't loaded, or the alias-prefix match in the health check is wrong
-        // for this Foundry Local version. The body lists what it did see.
+        // "Degraded" means Foundry Local answered but no loaded model id matched the configured
+        // alias's catalog variant id (or, if the catalog could not be read, its prefix heuristic).
+        // The body lists what it did see.
         Assert.True(
             response.StatusCode == HttpStatusCode.OK && body.Contains("\"status\":\"Healthy\""),
             $"Expected Healthy for model '{foundry.Model}', got HTTP {(int)response.StatusCode}: {body}");

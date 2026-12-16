@@ -41,11 +41,13 @@ public class InMemoryConversationStoreTests
             var store = CreateStore(maxConversations: max);
             using var barrier = new Barrier(threads);
 
-            var ids = await Task.WhenAll(Enumerable.Range(0, threads).Select(_ => Task.Run(() =>
+            // Dedicated threads (LongRunning) instead of ThreadPool workers: 16 threads blocking on
+            // a synchronous Barrier would otherwise starve parallel test collections of pool threads.
+            var ids = await Task.WhenAll(Enumerable.Range(0, threads).Select(_ => Task.Factory.StartNew(() =>
             {
                 barrier.SignalAndWait();
                 return store.Create();
-            })));
+            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default)));
 
             var surviving = ids.Count(id => store.Get(id) is not null);
             Assert.True(surviving <= max, $"Round {round}: {surviving} conversations survived, but MaxConversations is {max}.");

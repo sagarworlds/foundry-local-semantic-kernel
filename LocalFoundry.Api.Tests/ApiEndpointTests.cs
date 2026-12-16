@@ -37,6 +37,37 @@ public sealed class ApiEndpointTests : IDisposable
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
     }
 
+    [Theory]
+    [InlineData("localhost")]
+    [InlineData("localhost:5189")]
+    [InlineData("127.0.0.1:5189")]
+    [InlineData("[::1]:5189")]
+    public async Task Request_WithALoopbackHostHeader_IsAccepted(string host)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, "/api/info");
+        request.Headers.Host = host;
+
+        var response = await _client.SendAsync(request);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+    }
+
+    // DNS rebinding: a web page can point its own hostname at 127.0.0.1 and then talk to this
+    // unauthenticated API from the visitor's browser, but the browser still sends that hostname.
+    [Theory]
+    [InlineData("attacker.example")]
+    [InlineData("attacker.example:5189")]
+    [InlineData("192.168.1.20:5189")]
+    public async Task Request_WithAnUnexpectedHostHeader_IsRejected(string host)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, "/api/info");
+        request.Headers.Host = host;
+
+        var response = await _client.SendAsync(request);
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+    }
+
     [Fact]
     public async Task OpenApi_DescribesEveryApiEndpointAndItsErrorResponses()
     {

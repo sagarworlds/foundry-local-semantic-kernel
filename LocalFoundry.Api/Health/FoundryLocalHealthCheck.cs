@@ -67,21 +67,29 @@ public sealed class FoundryLocalHealthCheck : IHealthCheck
             $"(loaded: {loaded}). Run 'foundry model load {_modelId}' or change FoundryLocal:ModelId.");
     }
 
-    // When the catalog resolved the alias, only its exact variant id(s) count: a prefix match
-    // would call "phi-4" loaded when only "phi-4-mini" is, and miss aliases such as
-    // "deepseek-r1-7b" whose variant id does not start with the alias. When the catalog cannot
-    // answer, keep the previous heuristic: configuration holds an alias ("qwen2.5-0.5b") while
-    // Foundry Local lists full variant ids ("qwen2.5-0.5b-instruct-generic-cpu:4"), so a variant
-    // counted as the alias when it started with it (an exact id always counts).
+    // An exact match with the configured model id always counts (even when the runtime reports bare
+    // aliases instead of variant ids). Otherwise, when the catalog resolved the alias, only its
+    // variant id(s) count: a prefix match would call "phi-4" loaded when only "phi-4-mini" is,
+    // and miss aliases such as "deepseek-r1-7b" whose variant id does not start with the alias.
+    // When the catalog cannot answer, keep the previous heuristic: configuration holds an alias
+    // ("qwen2.5-0.5b") while Foundry Local lists full variant ids
+    // ("qwen2.5-0.5b-instruct-generic-cpu:4"), so a variant counts as the alias when it starts with it.
     private bool IsConfiguredModel(string loadedModelId, IReadOnlyList<string>? expectedModelIds)
     {
-        if (expectedModelIds is not null)
+        var trimmedLoaded = loadedModelId.Trim();
+        var trimmedConfigured = _modelId.Trim();
+
+        if (string.Equals(trimmedLoaded, trimmedConfigured, StringComparison.OrdinalIgnoreCase))
         {
-            return expectedModelIds.Any(expected => ModelIdsEqual(loadedModelId, expected));
+            return true;
         }
 
-        return string.Equals(loadedModelId, _modelId, StringComparison.OrdinalIgnoreCase)
-            || loadedModelId.StartsWith(_modelId, StringComparison.OrdinalIgnoreCase);
+        if (expectedModelIds is not null)
+        {
+            return expectedModelIds.Any(expected => ModelIdsEqual(trimmedLoaded, expected));
+        }
+
+        return trimmedLoaded.StartsWith(trimmedConfigured, StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool ModelIdsEqual(string loadedModelId, string expectedModelId) =>

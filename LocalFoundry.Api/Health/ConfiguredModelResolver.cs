@@ -47,11 +47,12 @@ public sealed class ConfiguredModelResolver
     private readonly TimeSpan _failureTtl;
 
     // Guarded by _gate. Catalog fetches run on a background task so a probe never waits on the
-    // SDK's own initialization; at most one fetch is in flight at a time.
+    // SDK's own initialization; at most one fetch is in flight at a time. The full catalog
+    // snapshot is cached so different aliases reuse it without evicting one another.
     private readonly object _gate = new();
-    private string? _cachedAlias;
-    private IReadOnlyList<string>? _cachedModelIds;
+    private IReadOnlyList<FoundryModelSummary>? _cachedCatalog;
     private DateTimeOffset _freshUntil;
+    private DateTimeOffset _missingRetryAfter;
     private DateTimeOffset _nextAttemptAfter;
     private Task? _fetchTask;
     private bool _fetchInFlight;
@@ -92,20 +93,38 @@ public sealed class ConfiguredModelResolver
     /// <returns>The expected variant ids, or <see langword="null"/> if unavailable.</returns>
     public async Task<IReadOnlyList<string>?> GetExpectedModelIdsAsync(string modelId, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (string.IsNullOrWhiteSpace(modelId))
+        {
+            return null;
+        }
+
         Task? fetchToWait;
+        bool waitedForFetch = false;
 
         lock (_gate)
         {
             var now = _timeProvider.GetUtcNow();
-            if (IsFreshCacheFor(modelId, now))
+            if (_cachedCatalog is not null)
             {
-                return _cachedModelIds;
+                var cached = ResolveExpectedIds(_cachedCatalog, modelId);
+                if (cached.Count > 0 && now < _freshUntil)
+                {
+                    return cached;
+                }
+
+                // Wait out the cooldown before re-querying for an alias the catalog did not list.
+                if (cached.Count == 0 && now < _missingRetryAfter)
+                {
+                    return null;
+                }
             }
 
             if (!_fetchInFlight && now >= _nextAttemptAfter)
             {
                 _fetchInFlight = true;
-                fetchToWait = _fetchTask = Task.Run(() => FetchAsync(modelId));
+                fetchToWait = _fetchTask = Task.Run(FetchAsync);
             }
             else
             {
@@ -118,64 +137,59 @@ public sealed class ConfiguredModelResolver
             // Bound the latency this probe absorbs: if the fetch has not landed within the wait
             // budget, answer with whatever is cached (possibly nothing) and let a later probe
             // benefit from the background fetch once it completes.
-            await Task.WhenAny(fetchToWait, Task.Delay(_probeWaitTimeout, cancellationToken));
-            if (cancellationToken.IsCancellationRequested)
-            {
-                throw new OperationCanceledException(cancellationToken);
-            }
+            using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            await Task.WhenAny(fetchToWait, Task.Delay(_probeWaitTimeout, _timeProvider, waitCts.Token)).ConfigureAwait(false);
+            waitCts.Cancel();
+            cancellationToken.ThrowIfCancellationRequested();
+            waitedForFetch = fetchToWait.IsCompleted;
         }
+
+        IReadOnlyList<string>? resolved;
+        bool catalogAnsweredMissing;
 
         lock (_gate)
         {
             // A fresh answer if the fetch landed, the previous (stale) answer while a refresh is
-            // running, or null when this alias has never been resolved.
-            return string.Equals(_cachedAlias, modelId, StringComparison.OrdinalIgnoreCase)
-                ? _cachedModelIds
-                : null;
+            // running, or null when the catalog has not answered yet (or does not list this alias).
+            resolved = _cachedCatalog is not null ? ResolveExpectedIds(_cachedCatalog, modelId) : null;
+            catalogAnsweredMissing = waitedForFetch && _cachedCatalog is not null && _nextAttemptAfter == default && resolved is { Count: 0 };
         }
+
+        if (catalogAnsweredMissing)
+        {
+            _logger.LogDebug(
+                "The Foundry Local catalog has no entry for model '{ModelId}'; the health check will fall back to its prefix heuristic.",
+                modelId);
+        }
+
+        return resolved is { Count: > 0 } ? resolved : null;
     }
 
-    private bool IsFreshCacheFor(string modelId, DateTimeOffset now) =>
-        _cachedModelIds is not null
-        && string.Equals(_cachedAlias, modelId, StringComparison.OrdinalIgnoreCase)
-        && now < _freshUntil;
-
-    private async Task FetchAsync(string modelId)
+    private async Task FetchAsync()
     {
+        using var timeout = new CancellationTokenSource(_fetchTimeout, _timeProvider);
         try
         {
-            using var timeout = new CancellationTokenSource(_fetchTimeout);
             var models = await _catalog.ListModelsAsync(timeout.Token).ConfigureAwait(false);
-            var expected = ResolveExpectedIds(models, modelId);
+            var snapshot = models?
+                .Where(model => !string.IsNullOrWhiteSpace(model.Id))
+                .ToList() ?? [];
 
             lock (_gate)
             {
                 var now = _timeProvider.GetUtcNow();
-                if (expected.Count > 0)
-                {
-                    _cachedAlias = modelId;
-                    _cachedModelIds = expected;
-                    _freshUntil = now + _positiveTtl;
-                    _nextAttemptAfter = default;
-                }
-                else
-                {
-                    _logger.LogDebug(
-                        "The Foundry Local catalog has no entry for model '{ModelId}'; the health check will fall back to its prefix heuristic.",
-                        modelId);
-                    _cachedAlias = modelId;
-                    _cachedModelIds = null;
-                    _freshUntil = default;
-                    _nextAttemptAfter = now + _failureTtl;
-                }
+                _cachedCatalog = snapshot;
+                _freshUntil = now + _positiveTtl;
+                _missingRetryAfter = now + _failureTtl;
+                _nextAttemptAfter = default;
             }
         }
-        catch (OperationCanceledException ex)
+        catch (OperationCanceledException ex) when (timeout.IsCancellationRequested)
         {
             _logger.LogWarning(
                 ex,
-                "Resolving model '{ModelId}' through the Foundry Local catalog was cancelled (fetch timeout {FetchTimeout}); the health check will fall back to its prefix heuristic.",
-                modelId, _fetchTimeout);
+                "Resolving models through the Foundry Local catalog timed out after {FetchTimeout}; the health check will fall back to its prefix heuristic.",
+                _fetchTimeout);
             MarkFailure();
         }
         catch (Exception ex)
@@ -184,8 +198,7 @@ public sealed class ConfiguredModelResolver
             // only loses the exact match for now; the runtime probe itself already succeeded.
             _logger.LogWarning(
                 ex,
-                "Could not resolve model '{ModelId}' through the Foundry Local catalog; the health check will fall back to its prefix heuristic.",
-                modelId);
+                "Could not resolve models through the Foundry Local catalog; the health check will fall back to its prefix heuristic.");
             MarkFailure();
         }
         finally
@@ -210,18 +223,14 @@ public sealed class ConfiguredModelResolver
 
     // An entry matches when its alias is the configured model, or when the configured model is
     // already a full variant id listed in the catalog.
-    private static IReadOnlyList<string> ResolveExpectedIds(IReadOnlyList<FoundryModelSummary>? models, string modelId)
+    private static IReadOnlyList<string> ResolveExpectedIds(IReadOnlyList<FoundryModelSummary> models, string modelId)
     {
-        if (models is null)
-        {
-            return [];
-        }
+        var target = modelId.Trim();
 
         return models
-            .Where(model => !string.IsNullOrWhiteSpace(model.Id)
-                && (string.Equals(model.Alias, modelId, StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(model.Id, modelId, StringComparison.OrdinalIgnoreCase)))
-            .Select(model => model.Id)
+            .Where(model => string.Equals(model.Alias?.Trim(), target, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(model.Id.Trim(), target, StringComparison.OrdinalIgnoreCase))
+            .Select(model => model.Id.Trim())
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
     }

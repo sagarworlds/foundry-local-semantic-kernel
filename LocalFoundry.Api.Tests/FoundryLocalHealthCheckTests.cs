@@ -78,6 +78,18 @@ public sealed class FoundryLocalHealthCheckTests
     }
 
     [Fact]
+    public async Task CatalogResolvedAlias_BareAliasLoadedInRuntime_IsHealthy()
+    {
+        // If the runtime lists the configured alias itself rather than the variant id, an exact
+        // match still counts without re-enabling prefix matching.
+        var check = CreateCheck("qwen2.5-0.5b", Loaded("qwen2.5-0.5b"), CatalogWith(("qwen2.5-0.5b", "qwen2.5-0.5b-instruct-generic-cpu:4")));
+
+        var result = await check.CheckHealthAsync(new HealthCheckContext());
+
+        Assert.Equal(HealthStatus.Healthy, result.Status);
+    }
+
+    [Fact]
     public async Task CatalogUnavailable_FallsBackToPrefixHeuristic()
     {
         var catalog = new FakeModelCatalogService { ExceptionToThrow = new FoundryLocalException("SDK unavailable") };

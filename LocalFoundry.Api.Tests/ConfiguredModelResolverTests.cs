@@ -176,6 +176,108 @@ public sealed class ConfiguredModelResolverTests
         Assert.Equal(1, catalog.CallCount);
     }
 
+    [Fact]
+    public async Task DifferentAliasesReuseTheSameCachedCatalogWithoutEvictingEachOther()
+    {
+        var catalog = new FakeModelCatalogService
+        {
+            Models =
+            [
+                new FoundryModelSummary("phi-4", "Phi-4-instruct-generic-cpu:1"),
+                new FoundryModelSummary("deepseek-r1-7b", "deepseek-r1-distill-qwen-7b-generic-cpu:4"),
+            ],
+        };
+        var time = new ManualTimeProvider();
+        var resolver = CreateResolver(catalog, time);
+
+        Assert.Equal(["Phi-4-instruct-generic-cpu:1"], await resolver.GetExpectedModelIdsAsync("phi-4", CancellationToken.None));
+        Assert.Null(await resolver.GetExpectedModelIdsAsync("not-in-catalog", CancellationToken.None));
+        Assert.Equal(["deepseek-r1-distill-qwen-7b-generic-cpu:4"], await resolver.GetExpectedModelIdsAsync("deepseek-r1-7b", CancellationToken.None));
+        Assert.Equal(1, catalog.CallCount);
+    }
+
+    [Fact]
+    public async Task AliasMissingFromCatalogIsNotRetriedUntilCooldownExpires()
+    {
+        var catalog = new FakeModelCatalogService
+        {
+            Models = [new FoundryModelSummary("some-model", "some-model:1")],
+        };
+        var time = new ManualTimeProvider();
+        var resolver = CreateResolver(catalog, time);
+
+        Assert.Null(await resolver.GetExpectedModelIdsAsync("later-model", CancellationToken.None));
+        Assert.Equal(1, catalog.CallCount);
+
+        catalog.Models =
+        [
+            new FoundryModelSummary("some-model", "some-model:1"),
+            new FoundryModelSummary("later-model", "later-model:1"),
+        ];
+
+        // Inside the cooldown, a missing alias does not re-query the catalog (while known entries stay fresh).
+        Assert.Null(await resolver.GetExpectedModelIdsAsync("later-model", CancellationToken.None));
+        Assert.Equal(["some-model:1"], await resolver.GetExpectedModelIdsAsync("some-model", CancellationToken.None));
+        Assert.Equal(1, catalog.CallCount);
+
+        time.Advance(ConfiguredModelResolver.DefaultFailureTtl + TimeSpan.FromSeconds(1));
+
+        Assert.Equal(["later-model:1"], await resolver.GetExpectedModelIdsAsync("later-model", CancellationToken.None));
+        Assert.Equal(2, catalog.CallCount);
+    }
+
+    [Fact]
+    public async Task RefreshFailurePreservesStaleCatalogAnswerUntilCooldownExpires()
+    {
+        var catalog = new FakeModelCatalogService
+        {
+            Models = [new FoundryModelSummary("some-model", "some-model:1")],
+        };
+        var time = new ManualTimeProvider();
+        var resolver = CreateResolver(catalog, time);
+
+        Assert.Equal(["some-model:1"], await resolver.GetExpectedModelIdsAsync("some-model", CancellationToken.None));
+        Assert.Equal(1, catalog.CallCount);
+
+        time.Advance(ConfiguredModelResolver.DefaultPositiveTtl + TimeSpan.FromSeconds(1));
+        catalog.ExceptionToThrow = new FoundryLocalException("SDK unavailable");
+
+        // Refresh fails, so the stale cached resolution is retained and failures respect the cooldown.
+        Assert.Equal(["some-model:1"], await resolver.GetExpectedModelIdsAsync("some-model", CancellationToken.None));
+        Assert.Equal(["some-model:1"], await resolver.GetExpectedModelIdsAsync("some-model", CancellationToken.None));
+        Assert.Equal(2, catalog.CallCount);
+
+        catalog.ExceptionToThrow = null;
+        catalog.Models = [new FoundryModelSummary("some-model", "some-model:2")];
+        time.Advance(ConfiguredModelResolver.DefaultFailureTtl + TimeSpan.FromSeconds(1));
+
+        Assert.Equal(["some-model:2"], await resolver.GetExpectedModelIdsAsync("some-model", CancellationToken.None));
+        Assert.Equal(3, catalog.CallCount);
+    }
+
+    [Fact]
+    public async Task CancelledTokenThrowsWithoutCallingCatalog()
+    {
+        var catalog = new FakeModelCatalogService();
+        var resolver = CreateResolver(catalog, TimeProvider.System);
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => resolver.GetExpectedModelIdsAsync("qwen2.5-0.5b", cts.Token));
+        Assert.Equal(0, catalog.CallCount);
+    }
+
+    [Fact]
+    public async Task BlankModelIdReturnsNullWithoutCallingCatalog()
+    {
+        var catalog = new FakeModelCatalogService();
+        var resolver = CreateResolver(catalog, TimeProvider.System);
+
+        Assert.Null(await resolver.GetExpectedModelIdsAsync("  ", CancellationToken.None));
+        Assert.Equal(0, catalog.CallCount);
+    }
+
     private static ConfiguredModelResolver CreateResolver(
         FakeModelCatalogService catalog,
         TimeProvider timeProvider,

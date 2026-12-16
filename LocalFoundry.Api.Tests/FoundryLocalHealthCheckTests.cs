@@ -158,6 +158,20 @@ public sealed class FoundryLocalHealthCheckTests
         Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(2), $"Probe took {stopwatch.Elapsed}, expected it to fall back without waiting for the slow catalog.");
     }
 
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("""{"status":"ok"}""")]
+    [InlineData("null")]
+    public async Task NonOpenAiJsonResponse_IsUnhealthy(string responseBody)
+    {
+        var check = CreateCheck("qwen2.5-0.5b", responseBody, CatalogWith(("qwen2.5-0.5b", "qwen2.5-0.5b-instruct-generic-cpu:4")));
+
+        var result = await check.CheckHealthAsync(new HealthCheckContext());
+
+        Assert.Equal(HealthStatus.Unhealthy, result.Status);
+        Assert.Contains("did not return a valid OpenAI model list", result.Description);
+    }
+
     private static FakeModelCatalogService CatalogWith(params (string Alias, string Id)[] entries) => new()
     {
         Models = entries.Select(entry => new FoundryModelSummary(entry.Alias, entry.Id)).ToList(),

@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using LocalFoundry.Api.Conversations;
 using LocalFoundry.Api.Models;
 using LocalFoundry.Api.Timeouts;
@@ -66,7 +67,7 @@ public static class ChatEndpoints
         }
 
         var reply = await ReplyEventStream.WriteAsync(
-            TextFragmentsAsync(chatClient.GetStreamingResponseAsync(session.Messages, request.ToChatOptions(), ct)),
+            TextFragmentsAsync(chatClient.GetStreamingResponseAsync(session.Messages, request.ToChatOptions(), ct), ct),
             httpResponse,
             loggerFactory.CreateLogger(typeof(ChatEndpoints)),
             ct);
@@ -82,9 +83,11 @@ public static class ChatEndpoints
     }
 
     // Updates carrying only metadata (role, usage) have no text worth sending.
-    private static async IAsyncEnumerable<string> TextFragmentsAsync(IAsyncEnumerable<ChatResponseUpdate> updates)
+    private static async IAsyncEnumerable<string> TextFragmentsAsync(
+        IAsyncEnumerable<ChatResponseUpdate> updates,
+        [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
-        await foreach (var update in updates)
+        await foreach (var update in updates.WithCancellation(cancellationToken))
         {
             if (!string.IsNullOrEmpty(update.Text))
             {

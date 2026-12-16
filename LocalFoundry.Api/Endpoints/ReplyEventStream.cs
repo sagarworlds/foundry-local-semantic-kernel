@@ -47,12 +47,17 @@ internal static class ReplyEventStream
             while (hasFragment)
             {
                 reply.Append(enumerator.Current);
-                await events.WriteAsync(TokenEvent, new ChatStreamToken(enumerator.Current), ct);
+                if (!await TryWriteEventAsync(events, TokenEvent, new ChatStreamToken(enumerator.Current), logger, ct))
+                {
+                    return null;
+                }
+
                 hasFragment = await enumerator.MoveNextAsync();
             }
 
-            await events.WriteAsync(DoneEvent, new { }, ct);
-            return reply.ToString();
+            return await TryWriteEventAsync(events, DoneEvent, new { }, logger, ct)
+                ? reply.ToString()
+                : null;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -65,8 +70,27 @@ internal static class ReplyEventStream
         catch (Exception ex)
         {
             logger.LogError(ex, "Reply stream failed after the response had started.");
-            await events.WriteAsync(ErrorEvent, ToStreamError(ex), CancellationToken.None);
+            await TryWriteEventAsync(events, ErrorEvent, ToStreamError(ex), logger, CancellationToken.None);
             return null;
+        }
+    }
+
+    private static async Task<bool> TryWriteEventAsync<T>(
+        ServerSentEventWriter events, string eventName, T payload, ILogger logger, CancellationToken ct)
+    {
+        try
+        {
+            await events.WriteAsync(eventName, payload, ct);
+            return true;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            return false;
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException or OperationCanceledException)
+        {
+            logger.LogDebug(ex, "Client disconnected while writing SSE '{EventName}' event.", eventName);
+            return false;
         }
     }
 

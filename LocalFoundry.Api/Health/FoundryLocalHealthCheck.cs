@@ -46,7 +46,12 @@ public sealed class FoundryLocalHealthCheck : IHealthCheck
     private static async Task<IReadOnlyList<string>> ReadModelIdsAsync(HttpResponseMessage response, CancellationToken cancellationToken)
     {
         var list = await response.Content.ReadFromJsonAsync<ModelList>(cancellationToken);
-        return list?.Data?.Select(model => model.Id).OfType<string>().ToList() ?? [];
+        if (list?.Data is null)
+        {
+            throw new JsonException("Response JSON did not contain a 'data' array.");
+        }
+
+        return list.Data.Select(model => model.Id).OfType<string>().ToList();
     }
 
     // A missing model is Degraded rather than Unhealthy: the runtime itself is up, requests that
@@ -134,7 +139,7 @@ public sealed class FoundryLocalHealthCheck : IHealthCheck
             return DescribeModelState(loadedModels, expectedModelIds);
         }
         // Reachable but not speaking the expected protocol: most likely the port belongs to something else.
-        catch (JsonException ex)
+        catch (Exception ex) when (ex is JsonException or NotSupportedException)
         {
             return HealthCheckResult.Unhealthy($"{_modelsUri} did not return a valid OpenAI model list: {ex.Message}", ex);
         }

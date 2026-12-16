@@ -127,10 +127,14 @@ public sealed class ApiEndpointTests : IDisposable
         Assert.Equal(1, _factory.Catalog.CallCount);
     }
 
-    [Fact]
-    public async Task Health_EndpointIsNotAnOpenAiApi_Returns503()
+    [Theory]
+    [InlineData("<html>some other server</html>")]
+    [InlineData("""{"status":"ok"}""")]
+    [InlineData("{}")]
+    [InlineData("null")]
+    public async Task Health_EndpointIsNotAnOpenAiApi_Returns503(string body)
     {
-        _factory.FoundryLocalHttp.Body = "<html>some other server</html>";
+        _factory.FoundryLocalHttp.Body = body;
 
         var response = await _client.GetAsync("/health");
 
